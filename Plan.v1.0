@@ -1,0 +1,687 @@
+# Technical Spec: Windows 11 Workstation VM on Proxmox
+### Host: ASUS TUF Gaming F15 (i5-12500H · RTX 30xx · Intel Xe iGPU)
+**Use Case:** Daily development + gaming | **Doc Status:** Draft
+
+---
+
+## 1. Executive Summary
+
+This document specifies the prerequisites, architectural decisions, and configuration requirements to run Windows 11 as a primary workstation VM on Proxmox VE, hosted on an ASUS TUF Gaming F15 (Intel i5-12500H, NVIDIA RTX dGPU, Intel Xe iGPU).
+
+The intended use cases are daily development (VSCode, browsers, productivity tooling) and gaming. These two use cases create competing GPU requirements that form the central architectural tension of this setup: development tolerates a virtual or shared GPU, while gaming demands near-native discrete GPU access.
+
+The most significant constraint in this build is the laptop's **Optimus MUXless architecture** — the NVIDIA dGPU has no direct display output and must route through the Intel iGPU. This creates additional passthrough complexity that does not exist on desktop systems and requires ACPI-level intervention specific to Optimus laptops. This spec documents that path in full, alongside the simpler Intel SR-IOV path as a fallback for pure dev use.
+
+**Decision required before execution:** Section 2.3 presents a GPU Strategy Decision Matrix. The chosen path determines which sections of this spec apply.
+
+---
+
+## 2. Hardware & Architecture Reality Check
+
+### 2.1 Host Hardware Profile
+
+| Component | Detail |
+|---|---|
+| **CPU** | Intel Core i5-12500H (Alder Lake, 12th Gen) · 12 cores (4P + 8E), 16 threads |
+| **GPU 0 (iGPU)** | Intel Iris Xe Graphics (Alder Lake-P GT2) · shared system RAM |
+| **GPU 1 (dGPU)** | NVIDIA RTX 30xx series (Mobile) · GDDR6 |
+| **RAM** | 32 GB DDR5 |
+| **Storage** | NVMe SSD (3-partition layout: EFI, Proxmox, data) |
+| **Host OS** | Proxmox VE 8.x / 9.x |
+| **Bootloader** | systemd-boot (not GRUB — critical for kernel cmdline edits) |
+
+> ⚠️ **Bootloader Note:** On NVMe installs with EFI, Proxmox often uses systemd-boot, NOT GRUB. Kernel parameters must be added to `/etc/kernel/cmdline`, not `/etc/default/grub`. Running `proxmox-boot-tool status` will confirm which bootloader is active. This is a frequent source of failed IOMMU setups.
+
+---
+
+### 2.2 The Optimus Problem: Why This Laptop Is Different
+
+On a desktop with a discrete GPU, passthrough is relatively straightforward: the GPU sits in a PCIe slot with its own IOMMU group, and VFIO binds it before the host OS can claim it.
+
+On this laptop, NVIDIA's **Optimus MUXless architecture** changes the rules entirely:
+
+- The NVIDIA dGPU **has no physical display output**. It renders frames and passes them to the Intel iGPU, which outputs to the screen.
+- This means the dGPU's vBIOS is **not initialized by the UEFI** on boot. The UEFI loads the iGPU, and the NVIDIA firmware is loaded later via an **ACPI call** by the OS driver.
+- When you pass the dGPU to a Windows VM, the Windows NVIDIA driver attempts to load the vBIOS through the ACPI interface — **but the VM's virtual ACPI table doesn't have that data**. This causes **Error Code 43** (driver load failure).
+
+The fix requires constructing a custom ACPI Secondary Description Table (SSDT) that:
+1. Emulates a charged battery (required by NVIDIA mobile drivers to initialize)
+2. Exposes the vBIOS to the VM via a QEMU `fw_cfg` device
+
+This is entirely solvable but adds significant complexity versus a desktop GPU passthrough.
+
+**Additionally:** the Intel iGPU on 12th-gen Alder Lake no longer supports GVT-g (split passthrough used on 5th–10th gen). Instead it supports **SR-IOV via the `i915-sriov-dkms` kernel module**, which allows up to 7 virtual GPU instances to be shared across VMs.
+
+---
+
+### 2.3 GPU Strategy Decision Matrix
+
+Three architectural paths exist. Choose **one** before proceeding.
+
+| | **Path A: Virtual Display Only** | **Path B: NVIDIA dGPU Full Passthrough** | **Path C: Intel iGPU SR-IOV** |
+|---|---|---|---|
+| **Gaming capable** | ❌ No | ✅ Yes (near-native) | ❌ No (OpenGL/light workloads only) |
+| **Dev workload** | ✅ Yes | ✅ Yes | ✅ Yes |
+| **Setup complexity** | 🟢 Low | 🔴 High | 🟡 Medium |
+| **Host still usable** | ✅ Yes | ⚠️ dGPU unavailable to host | ✅ Yes |
+| **ACPI hacks required** | No | Yes (battery + vBIOS SSDT) | No |
+| **Kernel module required** | No | No | Yes (`i915-sriov-dkms`) |
+| **Display output** | noVNC / SPICE | Physical HDMI/USB-C | noVNC / SPICE |
+| **Recommended for** | Pure dev, remote access | Gaming + dev combo | Dev + media, shared iGPU |
+
+**For the stated use case (dev + gaming), Path B is the only viable path.** This spec covers all three but prioritizes Path B in its implementation sections.
+
+---
+
+## 3. Prerequisites: BIOS/UEFI Configuration
+
+Enter the TUF F15 BIOS (Del/F2 at POST) and verify/set the following before installing Proxmox or attempting passthrough.
+
+| Setting | Required Value | Why |
+|---|---|---|
+| **Intel Virtualization Technology (VT-x)** | Enabled | Required for KVM |
+| **Intel VT-d** | Enabled | Required for IOMMU/VFIO passthrough |
+| **IOMMU** | Enabled (sometimes under "Virtualization") | Activates DMAR hardware |
+| **Above 4G Decoding** | Enabled | Required for modern GPUs (especially RTX); allows PCIe devices to use >4GB BAR space |
+| **Resizable BAR (ReBAR)** | Optional but recommended | Improves GPU performance; must be enabled here AND in Windows NVIDIA Control Panel |
+| **CSM (Compatibility Support Module)** | Disabled | Forces pure UEFI mode; required for OVMF-based VM boot and GPU passthrough stability |
+| **Secure Boot** | Disabled on host | Interferes with DKMS modules (i915-sriov-dkms) and VFIO; can be re-enabled per-VM via OVMF |
+| **Fast Boot / Ultra Fast Boot** | Disabled | Skips hardware init that IOMMU/VFIO depend on at boot |
+| **ASUS-specific: iGPU Multi-Monitor** | Enabled | Keeps iGPU active for host console when dGPU is passed through |
+
+> ⚠️ **ASUS Laptop BIOS Note:** Many ASUS TUF models expose these settings under: `Advanced → CPU Configuration → Intel Virtualization Technology` and `Advanced → System Agent Configuration → VT-d`. The exact menu path varies by BIOS version. Update to the latest BIOS firmware before configuring — ASUS has released fixes for IOMMU groupings and PCIe stability in newer versions.
+
+**Verification after Proxmox boot:**
+```bash
+# Verify IOMMU is active in the kernel
+dmesg | grep -E "DMAR|IOMMU"
+# Expected line: "DMAR: IOMMU enabled"
+
+# Verify interrupt remapping (required for passthrough)
+dmesg | grep -i "irq remapping"
+# Expected: "DMAR-IR: Enabled IRQ remapping in x2apic mode"
+```
+
+If `DMAR: IOMMU enabled` does not appear, either VT-d is not enabled in BIOS, or the kernel parameter was not applied correctly (see Section 4.1).
+
+---
+
+## 4. Prerequisites: Proxmox Host OS Configuration
+
+### 4.1 Kernel & IOMMU
+
+> ⚠️ **Critical:** Proxmox on EFI/NVMe installs uses **systemd-boot**, not GRUB. Do NOT edit `/etc/default/grub`. Instead:
+
+```bash
+# Step 1: Confirm your bootloader
+proxmox-boot-tool status
+
+# Step 2: Add IOMMU parameters to the correct file
+nano /etc/kernel/cmdline
+```
+
+The `/etc/kernel/cmdline` file should be a **single line**. Add the following flags:
+
+```
+root=ZFS=rpool/ROOT/pve-1 boot=zfs quiet intel_iommu=on iommu=pt
+```
+
+| Parameter | Purpose |
+|---|---|
+| `intel_iommu=on` | Activates IOMMU for Intel VT-d |
+| `iommu=pt` | "Passthrough" mode — passes IOMMU domains directly; improves performance vs strict mode |
+
+**Optional parameters** (add only if needed during troubleshooting):
+
+| Parameter | When to add |
+|---|---|
+| `pcie_acs_override=downstream,multifunction` | If IOMMU groups are not isolated (devices sharing groups) |
+| `video=vesafb:off video=efifb:off` | If host framebuffer conflicts with GPU passthrough |
+| `initcall_blacklist=sysfb_init` | Alternative to above; cleans up framebuffer init conflicts |
+| `vfio_iommu_type1.allow_unsafe_interrupts=1` | If interrupt remapping is unavailable (not recommended) |
+
+```bash
+# Step 3: Rebuild the initramfs and boot entries
+update-initramfs -u -k all
+proxmox-boot-tool refresh
+
+# Step 4: Reboot and verify
+reboot
+dmesg | grep -E "DMAR|IOMMU"
+```
+
+---
+
+### 4.2 VFIO Module Stack
+
+Add the following to `/etc/modules` to load VFIO modules at boot:
+
+```bash
+nano /etc/modules
+```
+
+```
+vfio
+vfio_iommu_type1
+vfio_pci
+vfio_virqfd
+```
+
+> **Note for Proxmox 8.2+ / Kernel 6.8+:** `vfio_virqfd` is built into the kernel and no longer needs to be listed separately. Listing it anyway is harmless.
+
+Then apply:
+```bash
+update-initramfs -u -k all
+```
+
+**Verify VFIO is loaded after reboot:**
+```bash
+lsmod | grep vfio
+# Expected: vfio_pci, vfio_iommu_type1, vfio listed
+```
+
+**Check IOMMU groups** (critical — each device to be passed through needs its own group, or must include all devices in the group):
+```bash
+for d in /sys/kernel/iommu_groups/*/devices/*; do
+  n=${d#*/iommu_groups/*}; n=${n%%/*}
+  printf 'IOMMU Group %s ' "$n"
+  lspci -nns "${d##*/}"
+done
+```
+
+Identify your NVIDIA dGPU PCI address (e.g., `01:00.0`) and Intel iGPU (e.g., `00:02.0`). Note their IOMMU group numbers.
+
+---
+
+### 4.3 GPU Driver Blacklisting
+
+To prevent the Proxmox host from claiming the NVIDIA dGPU (which would block VFIO from binding it), blacklist the NVIDIA and Nouveau drivers:
+
+```bash
+nano /etc/modprobe.d/blacklist.conf
+```
+
+```
+# Prevent host from claiming NVIDIA dGPU (reserved for VM passthrough)
+blacklist nouveau
+blacklist nvidia
+blacklist nvidiafb
+blacklist nvidia_drm
+```
+
+> **Do NOT blacklist `i915`** (Intel iGPU driver) unless you intend to pass the iGPU through exclusively. The host needs i915 for its own display console.
+
+Create the VFIO binding config for the NVIDIA dGPU. Replace `10de:XXXX` and `10de:XXXX` with your actual GPU and audio device PCI IDs (from `lspci -nn`):
+
+```bash
+nano /etc/modprobe.d/vfio.conf
+```
+
+```
+options vfio-pci ids=10de:[GPU_ID],10de:[AUDIO_ID]
+```
+
+Then rebuild:
+```bash
+update-initramfs -u -k all
+reboot
+```
+
+**Verify VFIO is bound to the dGPU:**
+```bash
+lspci -nnk | grep -A3 NVIDIA
+# "Kernel driver in use: vfio-pci" = success
+# "Kernel driver in use: nvidia" = blacklist not applied correctly
+```
+
+---
+
+## 5. VM Configuration Blueprint
+
+### 5.1 Core VM Parameters
+
+When creating the VM in the Proxmox web UI (or via `qm create`), use these exact settings:
+
+| Parameter | Value | Rationale |
+|---|---|---|
+| **Machine Type** | `q35` | Modern PCIe topology; required for OVMF and GPU passthrough |
+| **BIOS** | OVMF (UEFI) | Windows 11 requires UEFI; also required for Secure Boot and PCIe passthrough |
+| **EFI Disk** | Add, 4M, Pre-enrolled keys | Stores UEFI vars; pre-enrolled keys enable Secure Boot out of the box |
+| **TPM** | v2.0 (virtual) | Mandatory for Windows 11; uses `tpmstate0` disk |
+| **CPU Type** | `host` | Exposes all host CPU features (AES-NI, AVX2, etc.) to guest; best for performance |
+| **SCSI Controller** | `virtio-scsi-single` | Best single-device SCSI performance; use `iothread=1` on the disk |
+| **Display** | `VirtIO-GPU` or `none` | VirtIO for initial install/console; `none` once GPU is passed through |
+| **OS Type** | `win11` | Optimizes QEMU hypervisor hints for Windows 11 |
+
+**Resulting VM config file** (`/etc/pve/qemu-server/<VMID>.conf`) key lines:
+```
+bios: ovmf
+machine: pc-q35-9.0
+cpu: host
+ostype: win11
+efidisk0: <storage>:vm-<id>-disk-0,efitype=4m,pre-enrolled-keys=1,size=4M
+tpmstate0: <storage>:vm-<id>-disk-1,size=4M,version=v2.0
+scsihw: virtio-scsi-single
+```
+
+---
+
+### 5.2 Storage & Disk
+
+| Setting | Value | Notes |
+|---|---|---|
+| **Bus/Device** | VirtIO SCSI (`scsi0`) | Requires driver load during Windows install |
+| **Cache** | `writeback` | Best performance; safe with QEMU Guest Agent installed |
+| **Discard** | Enabled | Passes TRIM through to underlying storage (SSD) |
+| **IO Thread** | Enabled | Dedicates an OS thread to disk I/O; major latency improvement |
+| **Minimum size** | 64 GB | Windows 11 baseline; 128 GB+ recommended for dev + games |
+| **Format** | Raw or qcow2 | Raw for max performance; qcow2 for snapshots |
+
+> ⚠️ **Snapshot limitation:** VMs with TPM state (`tpmstate0`) cannot use Proxmox live snapshots. Use Proxmox Backup Server (PBS) for backups, or stop the VM before snapshotting.
+
+---
+
+### 5.3 CPU & Memory
+
+| Setting | Value | Notes |
+|---|---|---|
+| **Sockets** | 1 | Match host topology |
+| **Cores** | 8–10 | Leave 2–4 cores for Proxmox host; i5-12500H has 12 threads total |
+| **Memory** | 16 GB | 16 GB minimum for dev + gaming; 24 GB ideal if host has 32 GB |
+| **Ballooning** | Enabled (with driver) | Allows dynamic memory sharing; requires VirtIO Balloon driver in Windows |
+| **NUMA** | Enabled | Improves memory locality; set `numa: 1` in config |
+| **Hugepages** | Optional | Reduces TLB pressure; set `hugepages: 1024` (2MB pages) for 2GB; advanced tuning |
+
+**CPU pinning (optional, for gaming performance):**
+```bash
+# Pin VM cores to specific physical cores
+qm set <VMID> --cpuunits 1024
+# Or use taskset after VM start for advanced pinning
+```
+
+---
+
+### 5.4 Network
+
+| Setting | Value | Notes |
+|---|---|---|
+| **Model** | `virtio` | Best performance; requires NetKVM driver from VirtIO ISO |
+| **Bridge** | `vmbr0` | Default bridge; adjust based on your VLAN architecture |
+| **Multiqueue** | `queues=4` | Matches core count; improves network throughput on multi-core VMs |
+
+The full hardware section of the VM config with GPU passthrough added will look like:
+```
+net0: virtio=XX:XX:XX:XX:XX:XX,bridge=vmbr0,queues=4
+scsi0: <storage>:vm-<id>-disk-2,cache=writeback,discard=on,iothread=1,size=128G
+hostpci0: 0000:01:00,pcie=1,x-vga=1,romfile=<vbios>.rom
+hostpci1: 0000:01:00.1,pcie=1
+```
+
+---
+
+## 6. GPU Passthrough Implementation
+
+### 6.1 NVIDIA dGPU Path (Full Passthrough — Gaming Capable)
+
+This path passes the RTX dGPU exclusively to the Windows VM. Due to the Optimus MUXless architecture, it requires three additional steps beyond a standard desktop passthrough.
+
+#### Step 1: Dump the vBIOS ROM
+
+The VM needs the GPU vBIOS to initialize the driver without going through the system ACPI:
+
+```bash
+# Find your GPU PCI address
+lspci -nn | grep NVIDIA
+# e.g., 01:00.0
+
+# Dump vBIOS (GPU must NOT be bound to vfio-pci yet)
+echo 1 > /sys/bus/pci/devices/0000:01:00.0/rom
+cat /sys/bus/pci/devices/0000:01:00.0/rom > /tmp/vbios.rom
+echo 0 > /sys/bus/pci/devices/0000:01:00.0/rom
+
+# Copy to the KVM shared directory
+cp /tmp/vbios.rom /usr/share/kvm/
+```
+
+> ⚠️ If the GPU is set as primary and initialized at boot, the dumped ROM will be corrupted. Use the vBIOS from TechPowerUp's GPU database as an alternative, or dump from within the OS before switching to passthrough mode.
+
+#### Step 2: Create the ACPI SSDT (Battery + vBIOS Table)
+
+This is the laptop-specific step. The SSDT does two things: emulates a battery (required by NVIDIA mobile drivers), and exposes the vBIOS via QEMU `fw_cfg`.
+
+```bash
+# Install ACPI tools
+apt install acpica-tools
+
+# Download the Optimus SSDT template
+# Source: https://github.com/jscinoz/optimus-vfio-docs
+# Or use the pre-built battery SSDT (base64 encoded)
+# Place compiled SSDT at:
+cp ssdt.aml /usr/share/kvm/ssdt.aml
+```
+
+Add to the VM config (`/etc/pve/qemu-server/<VMID>.conf`):
+```
+args: -acpitable file=/usr/share/kvm/ssdt.aml -fw_cfg name=opt/com.nvidia/vbios,file=/usr/share/kvm/vbios.rom
+```
+
+#### Step 3: Hide VM from NVIDIA Driver
+
+Modern NVIDIA drivers (post-465) no longer block VMs by default, but hiding KVM is still recommended for anti-cheat compatibility in games:
+
+```bash
+# In the VM config, modify the cpu line:
+cpu: host,hidden=1,flags=+pcid
+```
+
+And add Hyper-V vendor ID spoof to the `args` line:
+```
+args: -cpu host,hv_vendor_id=proxmox,kvm=off ...
+```
+
+#### Step 4: Add the dGPU to the VM
+
+In the Proxmox web UI under VM Hardware → Add → PCI Device:
+- Select the NVIDIA dGPU (`01:00.0`) — use "All Functions" to include the audio device automatically
+- Enable: **PCI-Express**, **Primary GPU**, **ROM-Bar**
+- Add ROM file path if using a custom vBIOS
+
+Or in the config file:
+```
+hostpci0: 0000:01:00,pcie=1,x-vga=1,romfile=vbios.rom
+```
+
+#### Step 5: Enable MSI (Message Signaled Interrupts) in Windows
+
+After Windows boots with the GPU visible, a registry tweak is required to prevent bootloop/BSOD issues caused by IRQ handling:
+
+```
+# In Windows Registry (after GPU driver install):
+HKLM\SYSTEM\CurrentControlSet\Enum\PCI\VEN_10DE...\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties
+MSISupported = DWORD:1
+```
+
+Use **NVCleanstall** to install NVIDIA drivers — it handles the MSI flag automatically and installs a cleaner driver than GeForce Experience.
+
+---
+
+### 6.2 Intel iGPU SR-IOV Path (Shared — Dev Workload)
+
+For development work without gaming, the Intel Xe iGPU can be shared across VMs via SR-IOV using the community `i915-sriov-dkms` module.
+
+```bash
+# Install kernel headers and DKMS
+apt install pve-headers-$(uname -r) dkms
+
+# Clone and install the SR-IOV DKMS module
+git clone https://github.com/strongtz/i915-sriov-dkms.git
+cd i915-sriov-dkms
+dkms add .
+dkms install i915-sriov-dkms/CURRENT_VERSION
+
+# Add kernel parameters
+# In /etc/kernel/cmdline, add:
+intel_iommu=on iommu=pt i915.enable_guc=7
+
+# Create virtual functions (7 max on Alder Lake)
+echo 1 > /sys/devices/pci0000:00/0000:00:02.0/sriov_numvfs
+# Persist via sysfs:
+echo "options i915 enable_guc=7" >> /etc/modprobe.d/i915.conf
+```
+
+Add to VM config as a mediated device (vGPU) — not a full PCI passthrough.
+
+> ⚠️ **Kernel compatibility:** The `i915-sriov-dkms` module has had compatibility issues across Proxmox kernel versions. Verify your kernel version is supported before relying on this path for production use. Check the module's GitHub issues page.
+
+---
+
+### 6.3 Architecture Decision & Recommendation
+
+| Scenario | Recommended Path |
+|---|---|
+| Gaming is a priority | **Path B (NVIDIA dGPU Full Passthrough)** |
+| Dev-only, keep host GPU access | **Path C (Intel iGPU SR-IOV)** |
+| Prototype/test first, no GPU needed | **Path A (Virtual Display)** |
+| Both dev + gaming simultaneously | **Not possible on single GPU** — must choose one at a time; requires VM shutdown/restart to switch modes |
+
+**Final recommendation for this build:** Start with Path A to validate the Windows 11 install, VirtIO driver stack, and licensing. Then implement Path B for gaming-capable operation. Keep Path C documented as a fallback.
+
+---
+
+## 7. Windows 11 Installation & VirtIO Drivers
+
+### 7.1 Required ISOs
+
+Download and upload both to Proxmox storage before creating the VM:
+
+| ISO | Source | Notes |
+|---|---|---|
+| **Windows 11** | [microsoft.com/software-download/windows11](https://www.microsoft.com/software-download/windows11) | Use Media Creation Tool or direct ISO download; 24H2 recommended |
+| **virtio-win** | [github.com/virtio-win/virtio-win-pkg-scripts](https://github.com/virtio-win/virtio-win-pkg-scripts/blob/master/README.md) | Always use the **latest stable** release; driver versions change frequently |
+
+Upload to Proxmox:
+```bash
+# Via web UI: Datacenter → Storage → local → ISO Images → Upload
+# Or via CLI:
+scp virtio-win-*.iso root@<PROXMOX_IP>:/var/lib/vz/template/iso/
+```
+
+---
+
+### 7.2 Installation Order & Critical Steps
+
+**VM Creation Checklist (before first boot):**
+- [ ] Machine: q35
+- [ ] BIOS: OVMF (UEFI)
+- [ ] EFI Disk: Added, 4M, Pre-enrolled keys checked
+- [ ] TPM: v2.0
+- [ ] Primary CD: Windows 11 ISO
+- [ ] Secondary CD (IDE): virtio-win ISO
+- [ ] Boot order: CD first, then SCSI disk
+
+**During installation:**
+
+1. Boot from Windows ISO — press any key when prompted
+2. Proceed to "Where do you want to install Windows?"
+3. **No disks visible** — this is expected. Click "Load driver"
+4. Browse to the virtio-win CD → `vioscsi\w11\amd64`
+5. Select "Red Hat VirtIO SCSI pass-through controller" → Next
+6. Your virtual disk now appears — select it, proceed
+7. Complete installation normally
+
+**Windows 11 24H2 account bypass** (to create local account, avoiding forced Microsoft account):
+```
+# At the "Let's connect you to a network" screen
+# Press Shift+F10 to open CMD, then:
+start ms-cxh:localonly
+```
+> Note: The older `OOBE\BYPASSNRO` command was removed in Windows 11 24H2. Use `ms-cxh:localonly` instead.
+
+---
+
+### 7.3 Post-Install Driver Stack
+
+After first boot into Windows, install drivers **in this order** (order matters):
+
+| # | Driver | Location on virtio-win CD | Purpose |
+|---|---|---|---|
+| 1 | **VirtIO SCSI** | `vioscsi\w11\amd64` | Already installed during setup |
+| 2 | **NetKVM** (Network) | `NetKVM\w11\amd64` | VirtIO network adapter |
+| 3 | **Balloon** (Memory) | `Balloon\w11\amd64` | Dynamic memory; required for ballooning to work |
+| 4 | **QEMU Guest Agent** | `guest-agent\qemu-ga-x86_64.msi` | Host↔VM communication; enables proper shutdown, IP reporting |
+| 5 | **VirtIO Serial** | `vioserial\w11\amd64` | Required by guest agent |
+| 6 | **All remaining** | Run `virtio-win-gt-x64.msi` | Installs all remaining VirtIO drivers in one shot |
+
+**Easiest method** — install everything with the MSI installer:
+```
+# In Windows, open the virtio-win CD drive (usually D:)
+# Run: virtio-win-gt-x64.msi
+# This installs: vioscsi, NetKVM, Balloon, vioserial, vioinput, and all other VirtIO drivers
+```
+
+**Then install:**
+- NVIDIA dGPU driver (once passthrough is active) — use NVCleanstall, not GeForce Experience
+- Intel Arc/Xe iGPU driver (if using SR-IOV path) — from Intel's driver download center
+- Windows Update — run fully before GPU driver install
+
+---
+
+## 8. Windows Licensing & Activation Strategy
+
+### 8.1 License Types & VM Compatibility
+
+| License Type | VM Activatable | Transferable | Recommended? |
+|---|---|---|---|
+| **Retail (boxed/digital)** | ✅ Yes | ✅ Yes (deactivate → reactivate) | ✅ Best choice |
+| **OEM** | ⚠️ Tied to first hardware | ❌ No | ⚠️ Risky in VM |
+| **Volume (KMS/MAK)** | ✅ Yes | Depends on agreement | For enterprise |
+| **Microsoft Account Digital License** | ✅ Yes | ✅ Via account | ✅ Good fallback |
+
+**For a Proxmox VM workstation, use a Retail license or link to a Microsoft Account digital license.** OEM licenses are technically bound to the first machine they activate on; moving them to a VM frequently causes activation failures.
+
+### 8.2 Stable VM UUID (Critical for Licensing)
+
+Windows activation ties to the hardware fingerprint, which in a VM includes the SMBIOS UUID. If the UUID changes (e.g., after VM clone or re-creation), Windows may require re-activation.
+
+Set a stable UUID in the VM config:
+```bash
+# Generate a UUID
+uuidgen
+# e.g., a3f2c891-1234-5678-abcd-ef0123456789
+
+# Set it in the VM config
+qm set <VMID> --smbios1 uuid=a3f2c891-1234-5678-abcd-ef0123456789
+```
+
+This UUID persists across host reboots and Proxmox upgrades. Do NOT delete and recreate the VM without noting this UUID if you want activation to survive.
+
+### 8.3 Re-activation After Hardware Changes
+
+If activation fails after a passthrough GPU change or other VM hardware modification:
+```
+# In Windows CMD (Admin):
+slmgr /upk          # Uninstall current product key
+slmgr /cpky         # Clear key from registry  
+slmgr /skms         # (if using KMS)
+```
+
+Then re-enter product key via Settings → System → Activation, or use Microsoft's activation troubleshooter.
+
+---
+
+## 9. Performance Tuning
+
+These tuning steps make the difference between "it works" and "it feels native":
+
+| Optimization | Setting | Impact |
+|---|---|---|
+| **CPU type: host** | `cpu: host` in VM config | Exposes AVX2, AES-NI — significant for compile + crypto |
+| **IO Thread** | `iothread=1` on disk | Reduces disk latency ~20–40% vs no iothread |
+| **Disk cache: writeback** | `cache=writeback` | Best throughput; safe with QEMU Guest Agent |
+| **Virtio multiqueue** | `queues=4` on network | Better NIC throughput on multi-core |
+| **NUMA topology** | `numa: 1` | Reduces memory access latency |
+| **Hugepages** | `hugepages=1024` | Reduces TLB thrash; 2GB of hugepages pre-allocated |
+| **Balloon driver** | Installed in Windows | Enables dynamic memory reclaim by host |
+| **MSI mode for GPU** | Registry tweak (NVCleanstall) | Prevents bootloop/BSOD with passed-through GPU |
+| **Windows power plan** | Set to "High Performance" | Prevents VM from idling CPU to C-states aggressively |
+| **Disable VM hibernation** | `powercfg -h off` in Windows | Frees disk space; hibernation in VM = corruption risk |
+
+**Host-side for gaming sessions:**
+```bash
+# Stop non-essential VMs before gaming to free RAM and CPU
+qm stop <OTHER_VMID>
+
+# Check host RAM pressure
+free -h
+```
+
+---
+
+## 10. Known Issues, Risks & Mitigations
+
+| Issue | Root Cause | Mitigation |
+|---|---|---|
+| **Error Code 43 (NVIDIA driver)** | MUXless ACPI — Windows driver can't load vBIOS | Install ACPI SSDT with battery emulation + fw_cfg vBIOS exposure (Section 6.1) |
+| **No disks during Windows install** | VirtIO SCSI driver not loaded | Load driver from virtio-win CD → `vioscsi\w11\amd64` during setup |
+| **IOMMU not enabled after reboot** | Edited GRUB instead of `/etc/kernel/cmdline` (systemd-boot host) | Confirm bootloader with `proxmox-boot-tool status`; edit correct file |
+| **GPU stuck in VFIO after VM shutdown** | Optimus MUXless — GPU cannot do a clean PCIe reset | Requires full host reboot to return GPU to host; no live hot-swap |
+| **Windows activation fails** | UUID changed or OEM license | Set stable `smbios1: uuid=` and use Retail/account-linked license |
+| **TPM blocks snapshots** | Proxmox limitation with tpmstate0 | Use PBS for backups; stop VM before snapshot |
+| **i915-sriov-dkms breaks on kernel update** | DKMS module not rebuilt | Pin kernel version or automate DKMS rebuild post-update |
+| **Secure Boot breaks DKMS modules** | Unsigned DKMS modules rejected | Disable Secure Boot on host; enable only per-VM via OVMF |
+| **GPU bootloop/black screen** | MSI (Message Signaled Interrupts) not enabled | Use NVCleanstall with MSI flag enabled during NVIDIA driver install |
+| **Host loses display after GPU passthrough** | iGPU handed to host, dGPU to VM — console OK | Use Proxmox web UI or SSH for host management; avoid VGA console dependency |
+
+---
+
+## Appendix: Reference Commands & Config Snippets
+
+### A. Complete VM Config Example (with GPU Passthrough)
+```ini
+# /etc/pve/qemu-server/<VMID>.conf
+agent: 1
+args: -acpitable file=/usr/share/kvm/ssdt.aml -fw_cfg name=opt/com.nvidia/vbios,file=/usr/share/kvm/vbios.rom -cpu host,hv_vendor_id=proxmox,kvm=off
+bios: ovmf
+boot: order=scsi0;ide2
+cores: 10
+cpu: host,hidden=1,flags=+pcid
+efidisk0: local-lvm:vm-<id>-disk-0,efitype=4m,pre-enrolled-keys=1,size=4M
+hostpci0: 0000:01:00,pcie=1,x-vga=1,romfile=vbios.rom
+hostpci1: 0000:01:00.1,pcie=1
+machine: pc-q35-9.0
+memory: 16384
+name: windows-workstation
+net0: virtio=XX:XX:XX:XX:XX:XX,bridge=vmbr0,queues=4
+numa: 1
+ostype: win11
+scsi0: local-lvm:vm-<id>-disk-2,cache=writeback,discard=on,iothread=1,size=128G
+scsihw: virtio-scsi-single
+smbios1: uuid=<STABLE-UUID>
+sockets: 1
+tpmstate0: local-lvm:vm-<id>-disk-1,size=4M,version=v2.0
+vga: none
+```
+
+### B. IOMMU Group Check Script
+```bash
+#!/bin/bash
+for d in /sys/kernel/iommu_groups/*/devices/*; do
+  n=${d#*/iommu_groups/*}; n=${n%%/*}
+  printf 'IOMMU Group %s ' "$n"
+  lspci -nns "${d##*/}"
+done | sort -V
+```
+
+### C. Key File Locations
+| File | Purpose |
+|---|---|
+| `/etc/kernel/cmdline` | Kernel boot parameters (systemd-boot hosts) |
+| `/etc/modules` | Kernel modules to load at boot |
+| `/etc/modprobe.d/blacklist.conf` | Driver blacklist |
+| `/etc/modprobe.d/vfio.conf` | VFIO PCI ID binding |
+| `/usr/share/kvm/` | ROM files and ACPI tables for VMs |
+| `/etc/pve/qemu-server/<VMID>.conf` | VM configuration |
+
+### D. Useful Verification Commands
+```bash
+# Confirm IOMMU active
+dmesg | grep -E "DMAR|IOMMU"
+
+# Check GPU driver binding
+lspci -nnk | grep -A3 -E "NVIDIA|VGA"
+
+# Check VFIO loaded
+lsmod | grep vfio
+
+# Check bootloader type
+proxmox-boot-tool status
+
+# Get PCI device IDs for vfio.conf
+lspci -nn | grep -E "NVIDIA|VGA"
+
+# List IOMMU groups
+for d in /sys/kernel/iommu_groups/*/devices/*; do echo "Group ${d#*/iommu_groups/*}" | cut -d/ -f1; lspci -nns "${d##*/}"; done
+```
+
+---
+*Last validated against: Proxmox VE 8.x/9.x · Windows 11 24H2 · virtio-win 0.1.266+ · NVIDIA driver 560+*
